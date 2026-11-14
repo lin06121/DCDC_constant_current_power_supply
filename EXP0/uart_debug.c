@@ -77,25 +77,29 @@ void UART_DebugLine(const char *s)
 //*****************************************************************************
 //
 // Function:    void UART_DebugADCDump(...)
-// Function:    output one line holding three ADC voltages (X.YYY V), their raw
-//              values (0-4095) and the calibrated current (X.YYY A).
+// Function:    print ADC voltages, raw values, calibrated current and DAC target.
 // Parameters:  raw0/raw1/raw2   three averaged raw values
 //              mv0/mv1/mv2      three millivolt values
 //              ima              actual current in mA
+//              dac_code         last code sent to the DAC
+//              dac_expected_mv  nominal DAC voltage for that code in mV
 // Returns:     none
 //
 //*****************************************************************************
 void UART_DebugADCDump(uint32_t raw0, uint32_t raw1, uint32_t raw2,
                        uint32_t mv0, uint32_t mv1, uint32_t mv2,
-                       uint32_t ima)
+                       uint32_t ima, uint32_t dac_code, uint32_t dac_expected_mv)
 {
-    char buf[80];
+    static char buf[128];  // Called from main only; keep the buffer off the stack.
 
-    sprintf(buf, "CH0=%u.%03uV(%u)  CH1=%u.%03uV(%u)  CH2=%u.%03uV(%u)  I=%u.%03uA\r\n",
+    snprintf(buf, sizeof(buf),
+            "CH0=%u.%03uV(%u)  CH1=%u.%03uV(%u)  CH2=%u.%03uV(%u)  I=%u.%03uA"
+            "  DAC_code=%u  DAC_exp=%u.%03uV\r\n",
             mv0 / 1000, mv0 % 1000, raw0,
             mv1 / 1000, mv1 % 1000, raw1,
             mv2 / 1000, mv2 % 1000, raw2,
-            ima / 1000, ima % 1000);
+            ima / 1000, ima % 1000,
+            dac_code, dac_expected_mv / 1000, dac_expected_mv % 1000);
 
     UART_DebugString(buf);
 }

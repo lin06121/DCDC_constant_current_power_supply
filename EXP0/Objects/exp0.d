@@ -1,6 +1,6 @@
 .\objects\exp0.o: exp0.c
-.\objects\exp0.o: E:\Developtool\keil\ARM\ARM_Compiler_5.06u7\Bin\..\include\stdint.h
-.\objects\exp0.o: E:\Developtool\keil\ARM\ARM_Compiler_5.06u7\Bin\..\include\stdbool.h
+.\objects\exp0.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdint.h
+.\objects\exp0.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdbool.h
 .\objects\exp0.o: inc/hw_ints.h
 .\objects\exp0.o: inc/hw_memmap.h
 .\objects\exp0.o: inc/hw_types.h
@@ -14,3 +14,6 @@
 .\objects\exp0.o: driverlib/timer.h
 .\objects\exp0.o: tm1638.h
 .\objects\exp0.o: uart_debug.h
+.\objects\exp0.o: DAC6571.h
+.\objects\exp0.o: inc/hw_i2c.h
+.\objects\exp0.o: driverlib/i2c.h

@@ -1,7 +1,7 @@
 .\objects\uart_debug.o: uart_debug.c
-.\objects\uart_debug.o: E:\Developtool\keil\ARM\ARM_Compiler_5.06u7\Bin\..\include\stdint.h
-.\objects\uart_debug.o: E:\Developtool\keil\ARM\ARM_Compiler_5.06u7\Bin\..\include\stdbool.h
-.\objects\uart_debug.o: E:\Developtool\keil\ARM\ARM_Compiler_5.06u7\Bin\..\include\stdio.h
+.\objects\uart_debug.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdint.h
+.\objects\uart_debug.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdbool.h
+.\objects\uart_debug.o: D:\Keil_v5\ARM\ARMCC\Bin\..\include\stdio.h
 .\objects\uart_debug.o: inc/hw_memmap.h
 .\objects\uart_debug.o: inc/hw_types.h
 .\objects\uart_debug.o: driverlib/gpio.h

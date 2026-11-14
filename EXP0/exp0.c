@@ -13,7 +13,7 @@
 //    8. DAC6571.c/.h drive PL0-SDA and PL1-SCL. Analog hardware performs regulation.
 // Author:	Shanghai Jiao Tong University, Dept. of Electronic Engineering
 // Version: 1.0.0.20201125
-// Date:	2020-11-25
+// Date:	2020-11-2+
 // History:
 //		2026-10-16: extended to three channels; timer-triggered sampling + hardware
 //		            oversampling + sliding average; shows voltage (mV).
@@ -151,31 +151,28 @@ volatile uint32_t g_ui32ADCAvg[ADC_NUM_CH];                  // latest per-chann
 //*************************************************************************************
 int main(void)
 {
+    uint32_t dac_code;
+
 	DevicesInit();            // MCU peripheral initialization
 
 	while (clock100ms < 3);   // wait >60 ms for TM1638 power-up to complete
 	TM1638_Init();	          // initialize TM1638
-    DAC6571_Fastmode_Operation(CurrentToDACCode(CURRENT_DEFAULT_MA));
+    dac_code = CurrentToDACCode(CURRENT_DEFAULT_MA);
+    DAC6571_Fastmode_Operation(dac_code);
 
 	while (1)
 	{
         if (clock100ms_flag == 1)       // 100 ms tick reached (UI refresh @10 Hz)
         {
-            uint32_t mv0, mv1, mv2, ima, left_value;
+            uint32_t mv0, mv1, mv2, raw2, ima, left_value, dac_expected_mv;
 
             clock100ms_flag = 0;
-
-            if (dac_update_flag == 1)
-            {
-                // Clear first: a press during conversion/transmission remains pending.
-                dac_update_flag = 0;
-                DAC6571_Fastmode_Operation(CurrentToDACCode(current_set_ma));
-            }
 
             // read the averaged raw values and convert them to millivolts
             mv0 = RawToMilliVolts(g_ui32ADCAvg[0]);   // CH0/PE3 (output voltage)
             mv1 = RawToMilliVolts(g_ui32ADCAvg[1]);   // CH1/PE2 (current-sense voltage)
-            mv2 = RawToMilliVolts(g_ui32ADCAvg[2]);   // CH2/PE1 (reserved; debug / phase 3)
+            raw2 = g_ui32ADCAvg[2];                  // CH2/PE1 (DAC output)
+            mv2 = RawToMilliVolts(raw2);
             ima = CurrentToMilliAmps(g_ui32ADCAvg[1]); // CH1/PE2 actual current (mA)
 
             // Left page: current setpoint (A) or divider-corrected output voltage (V).
@@ -196,9 +193,19 @@ int main(void)
             // light the first decimal point of each group -> display "X.YYY"
             pnt = (1 << 4) | (1 << 0);
 
-            // UART debug output: three voltages + raw values, @10 Hz
-            UART_DebugADCDump(g_ui32ADCAvg[0], g_ui32ADCAvg[1], g_ui32ADCAvg[2],
-                              mv0, mv1, mv2, ima);
+            // Report the ADC average with the DAC code used during sampling.
+            dac_expected_mv = (dac_code * DAC_SUPPLY_MV + DAC6571_code_max / 2) /
+                              DAC6571_code_max;
+            UART_DebugADCDump(g_ui32ADCAvg[0], g_ui32ADCAvg[1], raw2,
+                              mv0, mv1, mv2, ima, dac_code, dac_expected_mv);
+
+            // Apply the next code after logging so the ADC can average it before the next line.
+            if (dac_update_flag == 1)
+            {
+                dac_update_flag = 0;
+                dac_code = CurrentToDACCode(current_set_ma);
+                DAC6571_Fastmode_Operation(dac_code);
+            }
         }
 	}
 }

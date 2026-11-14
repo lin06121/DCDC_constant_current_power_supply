@@ -33,10 +33,10 @@ extern void UART_DebugString(const char *s);
 // Send a string and append "\r\n"
 extern void UART_DebugLine(const char *s);
 
-// Output one line of three ADC channels: voltage + raw value + current
+// Output ADC readings, calibrated current and the nominal DAC output.
 extern void UART_DebugADCDump(uint32_t raw0, uint32_t raw1, uint32_t raw2,
                               uint32_t mv0, uint32_t mv1, uint32_t mv2,
-                              uint32_t ima);
+                              uint32_t ima, uint32_t dac_code, uint32_t dac_expected_mv);
 
 //*****************************************************************************
 //
