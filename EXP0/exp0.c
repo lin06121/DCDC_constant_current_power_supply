@@ -11,9 +11,10 @@
 //    6. SW1: +0.1 A; SW4: -0.1 A; range 0.1-1.0 A, power-on default 0.8 A.
 //    7. LED8: setpoint page; LED7: output-voltage page. Right digits always show current.
 //    8. DAC6571.c/.h drive PL0-SDA and PL1-SCL. Analog hardware performs regulation.
+//    9. A slow software current loop trims the DAC after a nonblocking settling delay.
 // Author:	Shanghai Jiao Tong University, Dept. of Electronic Engineering
 // Version: 1.0.0.20201125
-// Date:	2020-11-2+
+// Date:	2020-11-25
 // History:
 //		2026-10-16: extended to three channels; timer-triggered sampling + hardware
 //		            oversampling + sliding average; shows voltage (mV).
@@ -72,6 +73,19 @@
 #define CURRENT_STEP_MA      100
 #define CURRENT_DEFAULT_MA   800
 
+// Stage-2 software loop, following the course programming guide, section 2.
+// Keep these parameters together for bench adjustment after stage-2 calibration.
+#define CC_SETTLE_MS         300u
+#define CC_SETTLE_TICKS      ((SYSTICK_FREQUENCY * CC_SETTLE_MS + 999u) / 1000u)
+#define CC_DEADBAND_MA       3u
+#define CC_DAC_STEP          1
+#define CC_DAC_POLARITY      1           // supplied U5A circuit: higher DAC -> higher current
+#define CC_OVP_THRESHOLD_MV  5150u
+#define CC_COARSE            0u
+#define CC_SETTLE            1u
+#define CC_FINE              2u
+#define CC_OVP               3u
+
 // Provisional board values: the .epro has empty values / generic library defaults.
 // Replace with actual resistors or calibrated ratios before testing output accuracy.
 // Voltage divider: Vout = Vadc * (R18 + R19) / R19; assume equal resistors for now.
@@ -99,6 +113,10 @@ void DevicesInit(void);     // MCU peripheral init; calls the functions above
 uint32_t RawToMilliVolts(uint32_t raw);     // convert ADC raw value to millivolts
 uint32_t CurrentToMilliAmps(uint32_t raw);  // convert CH1/PE2 raw value to actual current (mA)
 uint32_t CurrentToDACCode(uint32_t current_ma);
+bool CurrentControlStep(uint32_t now, uint16_t setpoint_ma, uint32_t measured_ma,
+                        uint32_t output_mv, bool measurement_valid, uint32_t *dac_code);
+static bool CurrentMeasurementReady(uint32_t raw0, uint32_t raw1, uint32_t output_mv,
+                                     uint8_t window_count, uint32_t new_sequences);
 void ScanKey(void);
 
 //*************************************************************************************
@@ -144,6 +162,13 @@ volatile uint8_t  g_ui8ADCWinIdx = 0;                        // ring buffer writ
 volatile uint8_t  g_ui8ADCWinCnt = 0;                        // number of filled samples
 volatile uint32_t g_ui32ADCAvg[ADC_NUM_CH];                  // latest per-channel average (0-4095)
 
+// ISR time/sample counters; the controller itself runs in main, never in an ISR.
+volatile uint32_t g_ui32ControlTicks = 0;
+volatile uint32_t g_ui32ADCSequences = 0;
+static uint8_t current_control_state = CC_COARSE;
+static uint16_t current_control_target_ma = 0;
+static uint32_t current_control_write_tick = 0;
+
 //*************************************************************************************
 //
 // Main program
@@ -152,31 +177,51 @@ volatile uint32_t g_ui32ADCAvg[ADC_NUM_CH];                  // latest per-chann
 int main(void)
 {
     uint32_t dac_code;
+    uint32_t previous_adc_sequence = 0;
 
 	DevicesInit();            // MCU peripheral initialization
 
 	while (clock100ms < 3);   // wait >60 ms for TM1638 power-up to complete
 	TM1638_Init();	          // initialize TM1638
-    dac_code = CurrentToDACCode(CURRENT_DEFAULT_MA);
-    DAC6571_Fastmode_Operation(dac_code);
+    dac_code = 0;
+    if (CurrentControlStep(g_ui32ControlTicks, CURRENT_DEFAULT_MA, 0, 0, false, &dac_code))
+        DAC6571_Fastmode_Operation(dac_code);
 
 	while (1)
 	{
         if (clock100ms_flag == 1)       // 100 ms tick reached (UI refresh @10 Hz)
         {
-            uint32_t mv0, mv1, mv2, raw2, ima, left_value, dac_expected_mv;
+            uint32_t mv0, mv1, mv2, raw0, raw1, raw2, ima, left_value, dac_expected_mv;
+            uint32_t adc_sequence, output_mv;
+            uint16_t setpoint_ma;
+            uint8_t adc_window_count;
+            bool interrupts_disabled, measurement_valid;
 
+            // Use one coherent ADC/UI snapshot. Restore the previous interrupt state.
+            interrupts_disabled = IntMasterDisable();
             clock100ms_flag = 0;
+            raw0 = g_ui32ADCAvg[0];
+            raw1 = g_ui32ADCAvg[1];
+            raw2 = g_ui32ADCAvg[2];
+            adc_sequence = g_ui32ADCSequences;
+            adc_window_count = g_ui8ADCWinCnt;
+            setpoint_ma = current_set_ma;
+            dac_update_flag = 0; // a later key interrupt remains pending for the next tick
+            if (!interrupts_disabled) IntMasterEnable();
 
             // read the averaged raw values and convert them to millivolts
-            mv0 = RawToMilliVolts(g_ui32ADCAvg[0]);   // CH0/PE3 (output voltage)
-            mv1 = RawToMilliVolts(g_ui32ADCAvg[1]);   // CH1/PE2 (current-sense voltage)
-            raw2 = g_ui32ADCAvg[2];                  // CH2/PE1 (DAC output)
+            mv0 = RawToMilliVolts(raw0);             // CH0/PE3 (output voltage)
+            mv1 = RawToMilliVolts(raw1);             // CH1/PE2 (current-sense voltage)
             mv2 = RawToMilliVolts(raw2);
-            ima = CurrentToMilliAmps(g_ui32ADCAvg[1]); // CH1/PE2 actual current (mA)
+            ima = CurrentToMilliAmps(raw1);           // CH1/PE2 actual current (mA)
+            output_mv = mv0 * VOLTAGE_RATIO_NUM / VOLTAGE_RATIO_DEN;
+            // Do not trim against an unfilled/stale filter or a railed current input.
+            measurement_valid = CurrentMeasurementReady(raw0, raw1, output_mv, adc_window_count,
+                                                        adc_sequence - previous_adc_sequence);
+            previous_adc_sequence = adc_sequence;
 
             // Left page: current setpoint (A) or divider-corrected output voltage (V).
-            left_value = display_page == 0 ? current_set_ma : mv0 * VOLTAGE_RATIO_NUM / VOLTAGE_RATIO_DEN;
+            left_value = display_page == 0 ? setpoint_ma : output_mv;
             digit[4] = left_value / 1000;
             digit[5] = left_value / 100 % 10;
             digit[6] = left_value / 10 % 10;
@@ -196,16 +241,14 @@ int main(void)
             // Report the ADC average with the DAC code used during sampling.
             dac_expected_mv = (dac_code * DAC_SUPPLY_MV + DAC6571_code_max / 2) /
                               DAC6571_code_max;
-            UART_DebugADCDump(g_ui32ADCAvg[0], g_ui32ADCAvg[1], raw2,
+            UART_DebugADCDump(raw0, raw1, raw2,
                               mv0, mv1, mv2, ima, dac_code, dac_expected_mv);
 
-            // Apply the next code after logging so the ADC can average it before the next line.
-            if (dac_update_flag == 1)
-            {
-                dac_update_flag = 0;
-                dac_code = CurrentToDACCode(current_set_ma);
+            // Keep the existing log associated with the code used during sampling.
+            // Key changes cause a coarse reset; otherwise the loop trims the code.
+            if (CurrentControlStep(g_ui32ControlTicks, setpoint_ma, ima, output_mv,
+                                   measurement_valid, &dac_code))
                 DAC6571_Fastmode_Operation(dac_code);
-            }
         }
 	}
 }
@@ -364,7 +407,7 @@ uint32_t CurrentToMilliAmps(uint32_t raw)
 //*************************************************************************************
 void ADC0SS1_Handler(void)
 {
-    uint32_t data[8];                 // FIFO depth 8, enough for all pending samples
+    uint32_t data[8];                 // enough storage to drain the SS1 FIFO
     int32_t  n, i, base;
 
     // clear the ADC0 sequencer-1 interrupt flag
@@ -372,8 +415,15 @@ void ADC0SS1_Handler(void)
 
     // read all pending FIFO samples (one trigger produces ADC_NUM_CH samples; drain extras)
     n = ADCSequenceDataGet(ADC0_BASE, 1, data);
-    if (n < ADC_NUM_CH)               // not a complete sequence yet -> skip
+    if (n != ADC_NUM_CH || ADCSequenceOverflow(ADC0_BASE, 1))
+    {
+        // A partial/overflowed FIFO cannot be trusted to preserve channel order.
+        ADCSequenceOverflowClear(ADC0_BASE, 1);
+        g_ui8ADCWinCnt = 0;
+        g_ui8ADCWinIdx = 0;
+        for (i = 0; i < ADC_NUM_CH; ++i) g_ui32ADCWinSum[i] = 0;
         return;
+    }
 
     // take the most recent complete three-channel sequence (data[base .. base+2] = CH0/CH1/CH2)
     base = n - ADC_NUM_CH;
@@ -382,7 +432,8 @@ void ADC0SS1_Handler(void)
     for (i = 0; i < ADC_NUM_CH; i++)
     {
         // subtract the value about to be overwritten, then add the new one (O(1) sliding average)
-        g_ui32ADCWinSum[i] -= g_ui32ADCWin[i][g_ui8ADCWinIdx];
+        if (g_ui8ADCWinCnt >= ADC_WINDOW_SIZE)
+            g_ui32ADCWinSum[i] -= g_ui32ADCWin[i][g_ui8ADCWinIdx];
         g_ui32ADCWin[i][g_ui8ADCWinIdx] = data[base + i];
         g_ui32ADCWinSum[i] += data[base + i];
 
@@ -397,6 +448,7 @@ void ADC0SS1_Handler(void)
     g_ui8ADCWinIdx = (g_ui8ADCWinIdx + 1) % ADC_WINDOW_SIZE;
     if (g_ui8ADCWinCnt < ADC_WINDOW_SIZE)
         g_ui8ADCWinCnt++;
+    ++g_ui32ADCSequences;
 }
 
 //*************************************************************************************
@@ -448,6 +500,7 @@ void DevicesInit(void)
 //*************************************************************************************
 void SysTick_Handler(void)       // tick period = 20 ms
 {
+    ++g_ui32ControlTicks;
 	// 0.1 s software timer (10 Hz), used for UI refresh / later phase-3 current sharing
 	if (++clock100ms >= V_T100ms)
 	{
@@ -479,6 +532,86 @@ uint32_t CurrentToDACCode(uint32_t current_ma)
     if (code < 0) code = 0;
     if (code >= DAC6571_code_max) code = DAC6571_code_max - 1;
     return (uint32_t)code;
+}
+
+static bool CurrentMeasurementReady(uint32_t raw0, uint32_t raw1, uint32_t output_mv,
+                                     uint8_t window_count, uint32_t new_sequences)
+{
+    // Zero current is expected at open load while the analog voltage limiter is
+    // active. Let that valid case enter CC_OVP; otherwise a zero current input
+    // must not make the loop wind the DAC upward when the power stage is off.
+    return window_count >= ADC_WINDOW_SIZE && new_sequences >= ADC_WINDOW_SIZE &&
+           raw0 < 4095u && raw1 < 4095u && (raw1 > 0 || output_mv > CC_OVP_THRESHOLD_MV);
+}
+
+// Return true only when main must send a new DAC code. Each explicit target
+// change restarts coarse setting; fine trims never alter the user's setpoint.
+// Measurement A, voltage B and feed-forward relation C still need board calibration.
+bool CurrentControlStep(uint32_t now, uint16_t setpoint_ma, uint32_t measured_ma,
+                        uint32_t output_mv, bool measurement_valid, uint32_t *dac_code)
+{
+    int32_t next_code;
+
+    if (setpoint_ma < CURRENT_MIN_MA) setpoint_ma = CURRENT_MIN_MA;
+    if (setpoint_ma > CURRENT_MAX_MA) setpoint_ma = CURRENT_MAX_MA;
+    if (setpoint_ma != current_control_target_ma) current_control_state = CC_COARSE;
+
+    if (current_control_state == CC_COARSE)
+    {
+        current_control_target_ma = setpoint_ma;
+        *dac_code = CurrentToDACCode(setpoint_ma);
+        current_control_write_tick = now;
+        current_control_state = CC_SETTLE;
+        return true;
+    }
+
+    // Hold the last commanded code until a fresh complete ADC window is available.
+    if (!measurement_valid) return false;
+
+    switch (current_control_state)
+    {
+        case CC_SETTLE:
+            if ((uint32_t)(now - current_control_write_tick) < CC_SETTLE_TICKS)
+                return false;
+            current_control_state = CC_FINE;
+            // fall through: evaluate the settled measurement in this same call
+        case CC_FINE:
+            break;
+
+        case CC_OVP:
+            if (measured_ma < setpoint_ma && output_mv > CC_OVP_THRESHOLD_MV)
+                return false;
+            current_control_state = CC_FINE; // load changed: resume feedback
+            break;
+
+        default:
+            current_control_state = CC_COARSE;
+            return false;
+    }
+
+    // The analog voltage limiter remains responsible for clamping the output.
+    // At open/light load, do not keep increasing the DAC to chase missing current.
+    if (measured_ma < setpoint_ma && output_mv > CC_OVP_THRESHOLD_MV)
+    {
+        current_control_state = CC_OVP;
+        return false;
+    }
+
+    next_code = (int32_t)*dac_code;
+    if (measured_ma > setpoint_ma && measured_ma - setpoint_ma > CC_DEADBAND_MA)
+        next_code -= CC_DAC_POLARITY * CC_DAC_STEP;
+    else if (measured_ma < setpoint_ma && setpoint_ma - measured_ma > CC_DEADBAND_MA)
+        next_code += CC_DAC_POLARITY * CC_DAC_STEP;
+    else return false; // deadband prevents one-code chatter at the target
+
+    if (next_code < 0) next_code = 0;
+    if (next_code >= DAC6571_code_max) next_code = DAC6571_code_max - 1;
+    if ((uint32_t)next_code == *dac_code) return false; // saturate without accumulating error
+
+    *dac_code = (uint32_t)next_code;
+    current_control_write_tick = now;
+    current_control_state = CC_SETTLE;
+    return true;
 }
 
 // Called every 20 ms; use the key_code/key_cnt pattern from dac_demo.c.
