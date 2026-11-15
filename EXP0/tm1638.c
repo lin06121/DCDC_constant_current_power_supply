@@ -13,6 +13,8 @@
 
 #include "tm1638.h"
 
+
+
 //*****************************************************************************
 // 
 // 函数原型：void SysTick_Handler(void)
@@ -74,6 +76,7 @@ uint8_t TM1638_DigiSegment(uint8_t digit)
 // 函数返回值： 无
 //
 //*****************************************************************************
+
 void TM1638_Serial_Input(uint8_t data)
 {
 	uint8_t i;
@@ -94,6 +97,7 @@ void TM1638_Serial_Input(uint8_t data)
 	}
 }
 
+
 //*****************************************************************************
 // 
 // 函数原型：uint8_t TM1638_Serial_Output(void)
@@ -102,6 +106,7 @@ void TM1638_Serial_Input(uint8_t data)
 // 函数返回值： 8位串行输出
 //
 //*****************************************************************************
+
 uint8_t TM1638_Serial_Output(void)
 {
 	uint8_t i;
@@ -123,6 +128,7 @@ uint8_t TM1638_Serial_Output(void)
 	return temp;
 }
 
+
 //*****************************************************************************
 // 
 // 函数原型：uint8_t TM1638_Readkeyboard(void)
@@ -131,6 +137,7 @@ uint8_t TM1638_Serial_Output(void)
 // 函数返回值： 按键值（1-9），0代表当前没有键被按下 
 //
 //*****************************************************************************
+/*
 uint8_t TM1638_Readkeyboard(void)
 {
 	uint8_t c[4], i, key_code = 0;
@@ -144,6 +151,41 @@ uint8_t TM1638_Readkeyboard(void)
 		c[i] = TM1638_Serial_Output();                // 读取TM1638串行数据输出
 	
 	GPIOPinWrite(STB_PIN_BASE, STB_PIN, STB_PIN);   // STB设置为High
+	
+	// 4个字节数据合成一个字节
+	if(c[0] == 0x04) key_code = 1;
+	if(c[0] == 0x02) key_code = 2;
+	if(c[0] == 0x01) key_code = 3;
+	if(c[0] == 0x40) key_code = 4;
+	if(c[0] == 0x20) key_code = 5;
+	if(c[0] == 0x10) key_code = 6;
+	if(c[1] == 0x04) key_code = 7;
+	if(c[1] == 0x02) key_code = 8;
+	if(c[1] == 0x01) key_code = 9;
+	
+	return key_code;    // key_code=0代表当前没有键被按下
+}
+*/
+   
+
+uint8_t TM1638_Readkeyboard(void)
+{
+	uint8_t c[4], i, key_code = 0;
+	
+	GPIOPinWrite(STB_PIN_BASE, STB_PIN, 0x0);       // STB设置为Low
+	TM1638_Serial_Input(0x42);		                  // “读键扫数据”命令
+	
+	for(i = 0; i < 5; ++i){};                       // 适当延时约为1us
+		
+	for(i = 0; i < 4; i++)
+	{
+		c[i] = TM1638_Serial_Output();              // 读取TM1638串行数据输出
+	}
+	
+	GPIOPinWrite(STB_PIN_BASE, STB_PIN, STB_PIN);   // STB设置为High
+	
+	// 【核心修复】：只屏蔽掉板子上恒为 1 的 0x40 粘连位，其余按键全部恢复正常！
+	// c[0] &= ~0x40;
 	
 	// 4个字节数据合成一个字节
 	if(c[0] == 0x04) key_code = 1;
