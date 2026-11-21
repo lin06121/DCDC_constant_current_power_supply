@@ -4,16 +4,16 @@
 // File name: exp0.c
 // Description:
 //    1. Three-channel ADC sampling on CH0/PE3, CH1/PE2 and CH2/PE1.
-//    2. Left 4 digits show current setpoint or output voltage; SW2 changes page.
-//    3. Right 4 digits show the output current in A [0.000-9.999 A].
+//    2. Left 4 digits show the current setpoint in A.
+//    3. SW2 switches the right 4 digits between output current (A) and output voltage (V).
 //    4. Timer0A (1 kHz) triggered sampling + 16x hardware oversampling + sliding-window average.
 //    5. Input voltage must stay within [0-3.3 V], otherwise the pin may be damaged.
 //    6. SW1: +0.1 A; SW4: -0.1 A; range 0.1-1.0 A, power-on default 0.8 A.
-//    7. LED8: setpoint page; LED7: output-voltage page. Right digits always show current.
+//    7. LED8: output-current page; LED7: output-voltage page.
 //    8. DAC6571.c/.h drive PL0-SDA and PL1-SCL. Analog hardware performs regulation.
 // Author:	Shanghai Jiao Tong University, Dept. of Electronic Engineering
 // Version: 1.0.0.20201125
-// Date:	2020-11-25
+// Date:	2020-11-2+
 // History:
 //		2026-10-16: extended to three channels; timer-triggered sampling + hardware
 //		            oversampling + sliding average; shows voltage (mV).
@@ -55,37 +55,39 @@
 #define ADC_NUM_CH        3             // number of ADC channels: CH0/PE3, CH1/PE2, CH2/PE1
 #define ADC_TRIGGER_HZ    1000          // Timer0A ADC trigger rate: 1 kHz
 #define ADC_OVS_FACTOR    16            // hardware oversampling 16x (16 kHz raw rate)
-#define ADC_WINDOW_SIZE   16            // software sliding-window size: 16 samples (~16 ms)
+#define ADC_WINDOW_SIZE   128           // software sliding-window size: 100 samples (~100 ms)
 #define ADC_CONST_MV      3300          // full scale 3.300 V, in mV
 
 // ---- Current-channel calibration (0.1 ohm sense resistor, PE2/CH1) ----
-// Least-squares fit against multimeter measurements:
-//     I(mA) = 0.665761 * V_adc(mV) + 28.453,  where V_adc(mV) = RawToMilliVolts(raw)
-// The slope is scaled by 65536 for fixed-point math (avoiding floating point); the
-// resulting offset error is below the 1 mA display resolution.
-#define CAL_I_MA_PER_MVQ   43632u       // 0.665761 * 65536 ~= 43632 (mA per ADC-mV)
-#define CAL_I_MA_OFFSET    28u          // intercept b = 28.453 mA, rounded
+// Measured fit over ADC codes 103..1258: I(mA) = 0.8241 * ADC_code + 14.075.
+// Scale both coefficients by 10000 to keep the calculation in integers.
+#define CAL_I_SCALE                 10000u
+#define CAL_I_MA_PER_CODE_SCALED     8241u
+#define CAL_I_OFFSET_MA_SCALED     140750u
 
 // Stage-2 setpoint and keypad parameters
 #define CURRENT_MIN_MA       100
 #define CURRENT_MAX_MA       1000
 #define CURRENT_STEP_MA      100
-#define CURRENT_STEP_MA_L    10
 #define CURRENT_DEFAULT_MA   800
 
-// Provisional board values: the .epro has empty values / generic library defaults.
-// Replace with actual resistors or calibrated ratios before testing output accuracy.
-// Voltage divider: Vout = Vadc * (R18 + R19) / R19; assume equal resistors for now.
-#define VOLTAGE_RATIO_NUM    2
-#define VOLTAGE_RATIO_DEN    1
+// CH0/PE3 least-squares fit over ADC codes 626..1857:
+// Vout(mV) = 2.40850298 * ADC_code + 33.91399345. Both coefficients use Q16.
+#define CAL_V_MV_PER_CODE_Q  157844u
+#define CAL_V_OFFSET_Q      2222587u
 #define DAC_SUPPLY_MV        3300
-// U5.1: Vfb=(1+R21/R20)*R28/(R22+R28)*ISEN-(R21/R20)*Vdac.
-// Example matched gain of 10; actual values are not yet confirmed.
-#define CC_R20_OHM           10000
-#define CC_R21_OHM           100000
-#define CC_R22_OHM           10000
-#define CC_R28_OHM           100000
-#define TPS_FB_MV            700
+
+// DAC code versus setpoint current in mA. Both fits include (975.3 mA, 270).
+// 0..270:   code = 0.30199074 * I -  25.07774030
+// 270..300: code = 0.90967184 * I - 618.23591324
+#define DAC_CAL_SCALE         65536
+#define DAC_CAL_LOW_SLOPE     19791
+#define DAC_CAL_LOW_OFFSET    (-1643495)
+#define DAC_CAL_HIGH_SLOPE    59616
+#define DAC_CAL_HIGH_OFFSET   (-40516709)
+#define DAC_CAL_HIGH_MIN_MA   976u       // first whole-mA setpoint above 975.3 mA
+#define DAC_CAL_SPLIT_CODE    270
+#define DAC_CAL_MAX_CODE      300
 
 //*************************************************************************************
 //
@@ -98,6 +100,7 @@ void TimerADCInit(void);    // Timer0A timer-triggered ADC initialization
 void SysTickInit(void);     // SysTick interrupt setup
 void DevicesInit(void);     // MCU peripheral init; calls the functions above
 uint32_t RawToMilliVolts(uint32_t raw);     // convert ADC raw value to millivolts
+static uint32_t VoltageToMilliVolts(uint32_t raw); // convert CH0/PE3 to output voltage (mV)
 uint32_t CurrentToMilliAmps(uint32_t raw);  // convert CH1/PE2 raw value to actual current (mA)
 uint32_t CurrentToDACCode(uint32_t current_ma);
 void ScanKey(void);
@@ -129,7 +132,7 @@ uint8_t led[] = {0, 0, 0, 0, 0, 0, 0, 0};
 // Stage-2 UI state; ScanKey() updates it in the SysTick ISR.
 volatile uint16_t current_set_ma = CURRENT_DEFAULT_MA;
 volatile uint8_t dac_update_flag = 0;
-volatile uint8_t display_page = 0;       // 0: Iset/Iout; 1: Vout/Iout
+volatile uint8_t display_page = 0;       // Right digits: 0 = Iout, 1 = Vout
 
 // Keypad scan state, following the course dac_demo.c.
 uint8_t key_code = 0;
@@ -165,31 +168,34 @@ int main(void)
 	{
         if (clock100ms_flag == 1)       // 100 ms tick reached (UI refresh @10 Hz)
         {
-            uint32_t mv0, mv1, mv2, raw2, ima, left_value, dac_expected_mv;
+            uint32_t raw0, raw1, output_mv, mv1, mv2, ima, left_value, right_value, dac_expected_mv;
 
             clock100ms_flag = 0;
 
-            // read the averaged raw values and convert them to millivolts
-            mv0 = RawToMilliVolts(g_ui32ADCAvg[0]);   // CH0/PE3 (output voltage)
-            mv1 = RawToMilliVolts(g_ui32ADCAvg[1]);   // CH1/PE2 (current-sense voltage)
-            raw2 = g_ui32ADCAvg[2];                  // CH2/PE1 (DAC output)
-            mv2 = RawToMilliVolts(raw2);
-            ima = CurrentToMilliAmps(g_ui32ADCAvg[1]); // CH1/PE2 actual current (mA)
+            // Reuse the averaged CH0 and CH1 codes for calibration and UART reporting.
+            raw0 = g_ui32ADCAvg[0];
+            raw1 = g_ui32ADCAvg[1];
+            output_mv = VoltageToMilliVolts(raw0);   // CH0/PE3 (calibrated output voltage)
+            mv1 = RawToMilliVolts(raw1);             // CH1/PE2 (current-sense voltage)
+            mv2 = RawToMilliVolts(g_ui32ADCAvg[2]);   // CH2/PE1 (DAC output)
+            ima = CurrentToMilliAmps(raw1);          // CH1/PE2 actual current (mA)
 
-            // Left page: current setpoint (A) or divider-corrected output voltage (V).
-            left_value = display_page == 0 ? current_set_ma : mv0 * VOLTAGE_RATIO_NUM / VOLTAGE_RATIO_DEN;
+            // Left digits always show the setpoint in amperes.
+            left_value = current_set_ma;
             digit[4] = left_value / 1000;
             digit[5] = left_value / 100 % 10;
             digit[6] = left_value / 10 % 10;
             digit[7] = left_value % 10;
-            led[7] = (display_page == 0);       // LED8: current setpoint
-            led[6] = (display_page == 1);       // LED7: output voltage
 
-            // right 4 digits show the output current in X.YYY A format (ima is in mA)
-            digit[0] = ima / 1000; 	  // integer digit (A)
-            digit[1] = ima / 100 % 10;  // 0.1 A
-            digit[2] = ima / 10 % 10;   // 0.01 A
-            digit[3] = ima % 10;        // 0.001 A
+            // Right digits show measured current (mA) or divider-corrected output voltage (mV).
+
+            right_value = display_page ? output_mv : ima;
+            digit[0] = right_value / 1000;
+            digit[1] = right_value / 100 % 10;
+            digit[2] = right_value / 10 % 10;
+            digit[3] = right_value % 10;
+            led[7] = !display_page;            // LED8: output current
+            led[6] = display_page;             // LED7: output voltage
 
             // light the first decimal point of each group -> display "X.YYY"
             pnt = (1 << 4) | (1 << 0);
@@ -197,8 +203,8 @@ int main(void)
             // Report the ADC average with the DAC code used during sampling.
             dac_expected_mv = (dac_code * DAC_SUPPLY_MV + DAC6571_code_max / 2) /
                               DAC6571_code_max;
-            UART_DebugADCDump(g_ui32ADCAvg[0], g_ui32ADCAvg[1], raw2,
-                              mv0, mv1, mv2, ima, dac_code, dac_expected_mv);
+            UART_DebugADCDump(raw0, raw1, g_ui32ADCAvg[2],
+                              output_mv, mv1, mv2, ima, dac_code, dac_expected_mv);
 
             // Apply the next code after logging so the ADC can average it before the next line.
             if (dac_update_flag == 1)
@@ -337,21 +343,24 @@ uint32_t RawToMilliVolts(uint32_t raw)
     return (raw * ADC_CONST_MV + 2048) >> 12;
 }
 
+// Apply the CH0 calibration directly to the averaged ADC code.
+static uint32_t VoltageToMilliVolts(uint32_t raw)
+{
+    return (CAL_V_MV_PER_CODE_Q * raw + CAL_V_OFFSET_Q + 32768u) >> 16;
+}
+
 //*************************************************************************************
 //
 // Function:	uint32_t CurrentToMilliAmps(uint32_t raw)
-// Function:	Convert the CH1/PE2 ADC raw value to the actual output current (mA).
-//              The voltage dropped across the 0.1 ohm sense resistor is read on PE2
-//              after front-end amplification; the measured fit is
-//              I(mA) = 0.665761 * V_adc(mV) + 28.453, implemented in fixed point.
-// Parameters:	raw   CH1 raw sample value
-// Returns:		actual current in mA
+// Function:	Apply the current calibration directly to the CH1/PE2 ADC code.
+// Parameters:	raw   CH1 ADC code (0..4095)
+// Returns:		output current rounded to the nearest mA
 //
 //*************************************************************************************
 uint32_t CurrentToMilliAmps(uint32_t raw)
 {
-    uint32_t mv = RawToMilliVolts(raw);   // PE2 pin voltage (mV)
-    return ((CAL_I_MA_PER_MVQ * mv + 32768) >> 16) + CAL_I_MA_OFFSET;
+    uint32_t scaled_ma = CAL_I_MA_PER_CODE_SCALED * raw + CAL_I_OFFSET_MA_SCALED;
+    return (scaled_ma + CAL_I_SCALE / 2u) / CAL_I_SCALE;
 }
 
 //*************************************************************************************
@@ -463,22 +472,31 @@ void SysTick_Handler(void)       // tick period = 20 ms
 
 }
 
-// Convert a current setpoint to the 10-bit DAC code using the U5.1 circuit model.
-// This reuses the stage-1 ISEN calibration; recalibrate it for the actual stage-2 board.
+// Convert a current setpoint to a DAC code using the measured open-loop fits.
 uint32_t CurrentToDACCode(uint32_t current_ma)
 {
-    int64_t isen_uv, dac_uv, code;
+    int64_t scaled_code, code;
+    int32_t min_code, max_code;
 
-    isen_uv = ((int64_t)current_ma - CAL_I_MA_OFFSET) * 65536 * 1000 / CAL_I_MA_PER_MVQ;
-    dac_uv = (isen_uv * (CC_R20_OHM + CC_R21_OHM) * CC_R28_OHM /
-              (CC_R22_OHM + CC_R28_OHM) -
-              (int64_t)TPS_FB_MV * 1000 * CC_R20_OHM) / CC_R21_OHM;
-    code = (dac_uv * DAC6571_code_max + DAC_SUPPLY_MV * 500) / (DAC_SUPPLY_MV * 1000);
+    if (current_ma >= DAC_CAL_HIGH_MIN_MA)
+    {
+        scaled_code = (int64_t)current_ma * DAC_CAL_HIGH_SLOPE + DAC_CAL_HIGH_OFFSET;
+        min_code = DAC_CAL_SPLIT_CODE;
+        max_code = DAC_CAL_MAX_CODE;
+    }
+    else
+    {
+        scaled_code = (int64_t)current_ma * DAC_CAL_LOW_SLOPE + DAC_CAL_LOW_OFFSET;
+        min_code = 0;
+        max_code = DAC_CAL_SPLIT_CODE;
+    }
 
-    // The supplied driver's code_max is the number of levels (1024).
-    // Its valid input codes are 0..1023; keep the computed value in that range.
-    if (code < 0) code = 0;
-    if (code >= DAC6571_code_max) code = DAC6571_code_max - 1;
+    // Round to the nearest code, then stay within the measured segment range.
+    code = (scaled_code + DAC_CAL_SCALE / 2) / DAC_CAL_SCALE;
+    if (code < min_code)
+        return (uint32_t)min_code;
+    if (code > max_code)
+        return (uint32_t)max_code;
     return (uint32_t)code;
 }
 
@@ -499,44 +517,24 @@ void ScanKey(void)
                     {
                         current_set_ma += CURRENT_STEP_MA;
                         dac_update_flag = 1;
-                        display_page = 0;
+                        // display_page = 0;
                     }
                     break;
-
-                case 2:
+                case 4:
                     if (current_set_ma > CURRENT_MIN_MA)
                     {
                         current_set_ma -= CURRENT_STEP_MA;
                         dac_update_flag = 1;
-                        display_page = 0;
+                        // display_page = 0;
                     }
                     break;
-
-                case 4:
-                    if (current_set_ma < CURRENT_MAX_MA)
-                    {
-                        current_set_ma += CURRENT_STEP_MA_L;
-                        dac_update_flag = 1;
-                        display_page = 0;
-                    }
-                    break;
-
-                case 5:
-                    if (current_set_ma < CURRENT_MAX_MA)
-                    {
-                        current_set_ma -= CURRENT_STEP_MA_L;
-                        dac_update_flag = 1;
-                        display_page = 0;
-                    }
-                    break;
-
-                case 3:
+                case 2:
                     display_page = !display_page;
                     break;
                 default:
                     break;
             }
-            key_cnt = 5;              // a held key acts only once
+            key_cnt = 5;               // a held key acts only once
         }
     }
     else key_cnt = 0;                  // release permits the next press
