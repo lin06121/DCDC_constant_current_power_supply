@@ -6,7 +6,8 @@
 //    1. Three-channel ADC sampling on CH0/PE3, CH1/PE2 and CH2/PE1.
 //    2. Left 4 digits show the current setpoint in A.
 //    3. SW2 switches the right 4 digits between output current (A) and output voltage (V).
-//    4. Timer0A (1 kHz) triggered sampling + 16x hardware oversampling + sliding-window average.
+//    4. 1 kHz sampling and 16x hardware oversampling, with a sliding-window average
+//       on each channel and an additional low-pass filter on CH0.
 //    5. Input voltage must stay within [0-3.3 V], otherwise the pin may be damaged.
 //    6. SW1: +0.1 A; SW4: -0.1 A; range 0.1-1.0 A, power-on default 0.8 A.
 //    7. LED8: output-current page; LED7: output-voltage page.
@@ -55,8 +56,10 @@
 #define ADC_NUM_CH        3             // number of ADC channels: CH0/PE3, CH1/PE2, CH2/PE1
 #define ADC_TRIGGER_HZ    1000          // Timer0A ADC trigger rate: 1 kHz
 #define ADC_OVS_FACTOR    16            // hardware oversampling 16x (16 kHz raw rate)
-#define ADC_WINDOW_SIZE   128           // software sliding-window size: 100 samples (~100 ms)
+#define ADC_WINDOW_SIZE   128           // 128 samples per channel (~128 ms)
 #define ADC_CONST_MV      3300          // full scale 3.300 V, in mV
+#define CH0_IIR_DIVISOR   256           // alpha = 1/256 (~256 ms time constant at 1 kHz)
+#define CH0_IIR_SCALE    4096           // keep fractional ADC counts in the filter state
 
 // ---- Current-channel calibration (0.1 ohm sense resistor, PE2/CH1) ----
 // Measured fit over ADC codes 103..1258: I(mA) = 0.8241 * ADC_code + 14.075.
@@ -141,12 +144,12 @@ uint8_t key_cnt = 0;
 // System clock frequency
 uint32_t ui32SysClock;
 
-// ADC sliding-window filter state (updated in the ADC ISR, read in the main loop -> volatile)
-volatile uint32_t g_ui32ADCWin[ADC_NUM_CH][ADC_WINDOW_SIZE]; // per-channel ring buffer
-volatile uint32_t g_ui32ADCWinSum[ADC_NUM_CH];               // running sum (O(1) update)
+// Sliding-window state and the latest filtered codes for all three channels.
+volatile uint32_t g_ui32ADCWin[ADC_NUM_CH][ADC_WINDOW_SIZE];
+volatile uint32_t g_ui32ADCWinSum[ADC_NUM_CH];
 volatile uint8_t  g_ui8ADCWinIdx = 0;                        // ring buffer write index
 volatile uint8_t  g_ui8ADCWinCnt = 0;                        // number of filled samples
-volatile uint32_t g_ui32ADCAvg[ADC_NUM_CH];                  // latest per-channel average (0-4095)
+volatile uint32_t g_ui32ADCAvg[ADC_NUM_CH];                  // latest filtered code (0-4095)
 
 //*************************************************************************************
 //
@@ -172,7 +175,7 @@ int main(void)
 
             clock100ms_flag = 0;
 
-            // Reuse the averaged CH0 and CH1 codes for calibration and UART reporting.
+            // Reuse the filtered CH0 and CH1 codes for calibration and UART reporting.
             raw0 = g_ui32ADCAvg[0];
             raw1 = g_ui32ADCAvg[1];
             output_mv = VoltageToMilliVolts(raw0);   // CH0/PE3 (calibrated output voltage)
@@ -200,13 +203,13 @@ int main(void)
             // light the first decimal point of each group -> display "X.YYY"
             pnt = (1 << 4) | (1 << 0);
 
-            // Report the ADC average with the DAC code used during sampling.
+            // Report the filtered readings and the currently commanded DAC code.
             dac_expected_mv = (dac_code * DAC_SUPPLY_MV + DAC6571_code_max / 2) /
                               DAC6571_code_max;
             UART_DebugADCDump(raw0, raw1, g_ui32ADCAvg[2],
                               output_mv, mv1, mv2, ima, dac_code, dac_expected_mv);
 
-            // Apply the next code after logging so the ADC can average it before the next line.
+            // Apply the next code after logging this sample.
             if (dac_update_flag == 1)
             {
                 dac_update_flag = 0;
@@ -343,7 +346,7 @@ uint32_t RawToMilliVolts(uint32_t raw)
     return (raw * ADC_CONST_MV + 2048) >> 12;
 }
 
-// Apply the CH0 calibration directly to the averaged ADC code.
+// Apply the CH0 calibration directly to the filtered ADC code.
 static uint32_t VoltageToMilliVolts(uint32_t raw)
 {
     return (CAL_V_MV_PER_CODE_Q * raw + CAL_V_OFFSET_Q + 32768u) >> 16;
@@ -363,11 +366,30 @@ uint32_t CurrentToMilliAmps(uint32_t raw)
     return (scaled_ma + CAL_I_SCALE / 2u) / CAL_I_SCALE;
 }
 
+static uint32_t FilterCH0(uint32_t sum, uint32_t count)
+{
+    static bool initialized = false;
+    static int32_t filtered_q = 0;
+    int32_t average_q = (int32_t)(sum * CH0_IIR_SCALE / count);
+
+    // Track the running average until the first complete window is available.
+    if (!initialized)
+    {
+        filtered_q = average_q;
+        initialized = count == ADC_WINDOW_SIZE;
+    }
+    else
+    {
+        // Unity DC gain keeps the mean of the input waveform.
+        filtered_q += (average_q - filtered_q) / CH0_IIR_DIVISOR;
+    }
+    return (uint32_t)(filtered_q + CH0_IIR_SCALE / 2) / CH0_IIR_SCALE;
+}
+
 //*************************************************************************************
 //
 // Function:	void ADC0SS1_Handler(void)
-// Function:	ADC0 sample-sequencer-1 ISR (1 kHz); reads the three samples and
-//              performs the sliding-window average.
+// Function:	ADC0 sample-sequencer-1 ISR (1 kHz); filters the three channels.
 // Parameters:	none
 // Returns:		none
 //
@@ -375,38 +397,39 @@ uint32_t CurrentToMilliAmps(uint32_t raw)
 void ADC0SS1_Handler(void)
 {
     uint32_t data[8];                 // FIFO depth 8, enough for all pending samples
-    int32_t  n, i, base;
+    int32_t n, i, base;
+    uint32_t window_count;
 
     // clear the ADC0 sequencer-1 interrupt flag
     ADCIntClear(ADC0_BASE, 1);
 
-    // read all pending FIFO samples (one trigger produces ADC_NUM_CH samples; drain extras)
+    // Read the FIFO and discard batches whose channel order cannot be trusted.
     n = ADCSequenceDataGet(ADC0_BASE, 1, data);
-    if (n < ADC_NUM_CH)               // not a complete sequence yet -> skip
+    if (ADCSequenceOverflow(ADC0_BASE, 1))
+    {
+        ADCSequenceOverflowClear(ADC0_BASE, 1);
+        return;
+    }
+    if (n < ADC_NUM_CH || n % ADC_NUM_CH != 0)
         return;
 
-    // take the most recent complete three-channel sequence (data[base .. base+2] = CH0/CH1/CH2)
+    // Take the most recent complete sequence (CH0/CH1/CH2).
     base = n - ADC_NUM_CH;
 
-    // update each channel's ring buffer and running sum
-    for (i = 0; i < ADC_NUM_CH; i++)
+    if (g_ui8ADCWinCnt < ADC_WINDOW_SIZE)
+        ++g_ui8ADCWinCnt;
+    window_count = g_ui8ADCWinCnt;
+    for (i = 0; i < ADC_NUM_CH; ++i)
     {
-        // subtract the value about to be overwritten, then add the new one (O(1) sliding average)
         g_ui32ADCWinSum[i] -= g_ui32ADCWin[i][g_ui8ADCWinIdx];
         g_ui32ADCWin[i][g_ui8ADCWinIdx] = data[base + i];
         g_ui32ADCWinSum[i] += data[base + i];
-
-        // average over the samples actually filled until the window is full
-        if (g_ui8ADCWinCnt < ADC_WINDOW_SIZE)
-            g_ui32ADCAvg[i] = g_ui32ADCWinSum[i] / (g_ui8ADCWinCnt + 1);
-        else
-            g_ui32ADCAvg[i] = g_ui32ADCWinSum[i] / ADC_WINDOW_SIZE;
     }
 
-    // advance the write pointer and accumulate the filled-sample count
+    g_ui32ADCAvg[0] = FilterCH0(g_ui32ADCWinSum[0], window_count);
+    g_ui32ADCAvg[1] = g_ui32ADCWinSum[1] / window_count;
+    g_ui32ADCAvg[2] = g_ui32ADCWinSum[2] / window_count;
     g_ui8ADCWinIdx = (g_ui8ADCWinIdx + 1) % ADC_WINDOW_SIZE;
-    if (g_ui8ADCWinCnt < ADC_WINDOW_SIZE)
-        g_ui8ADCWinCnt++;
 }
 
 //*************************************************************************************
